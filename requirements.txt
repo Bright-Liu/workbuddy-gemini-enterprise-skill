@@ -2,3 +2,5 @@ fastapi>=0.115.0
 uvicorn>=0.30.0
 httpx>=0.27.0
 google-auth>=2.30.0
+# google.auth.transport.requests 由 proxy 直接 import，属于 google-auth 的可选依赖，必须显式安装
+requests>=2.31.0
