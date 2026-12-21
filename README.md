@@ -7,8 +7,11 @@
 - **Agent 工具调用双向桥接**：WorkBuddy 本地读写文件、执行终端命令等工具调用全链路打通
 - **思考过程折叠**：将 `streamAssist` 的 `thought: true` 分片映射为 `delta.reasoning_content`
 - **多轮会话池**：基于消息前缀 Hash 复用 Discovery Engine Session
-- **图片上下文上传**：Base64 图片自动走 `addContextFile` 上传并引用
+- **通道限速熔断**：429 窗口计数自动冷却；TOS 违规措辞的 403 冻结通道（`/health` 暴露状态）
+- **图片上下文上传**：Base64 图片自动走 `addContextFile` 挂到会话上下文（已知限制：模型对上传图片的可见性尚未经真实链路验证，历史上 `fileIds` 引用字段在 v1/v1alpha schema 中均不存在，已移除）
 - **开机自启常驻**：macOS `LaunchAgent` / Linux `systemd --user` 自动保活
+
+版本口径（2026-12-21 迁移）：默认走 GA 版 `v1`；仅带 tools 的请求走 `v1alpha`（保留 `actionSpec.actionDisabled`，防止 GE 服务端内置动作抢答）。两条路径均经真实上游验证（E5 对照实验）。
 
 ---
 

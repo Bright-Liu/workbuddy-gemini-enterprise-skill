@@ -42,14 +42,27 @@ PROJECT_ID=$(gcloud config get-value project 2>/dev/null)
 echo "PROJECT_ID=$PROJECT_ID"
 
 TOKEN=$(gcloud auth application-default print-access-token 2>/dev/null)
-for LOC in global us eu; do
-  HOST="discoveryengine.googleapis.com"
-  [[ "$LOC" != "global" ]] && HOST="${LOC}-discoveryengine.googleapis.com"
-  echo "=== Location: $LOC ==="
-  curl -s -H "Authorization: Bearer $TOKEN" -H "X-Goog-User-Project: $PROJECT_ID" \
-    "https://${HOST}/v1alpha/projects/${PROJECT_ID}/locations/${LOC}/collections/default_collection/engines" \
-    | python3 -c 'import sys,json; d=json.load(sys.stdin); print("\n".join(e.get("name","") for e in d.get("engines",[])) or d.get("error",{}).get("message","(none)"))'
-done
+export TOKEN PROJECT_ID
+# 注意：对 Google API 一律用 python 栈（urllib/httpx），不要用 curl——
+# 2026-12-21 实测部分网络出口对 curl 的 TLS/HTTP 栈指纹会返回边缘 HTML 404。
+python3 - <<'PY'
+import json, os, urllib.request
+token, project = os.environ["TOKEN"], os.environ["PROJECT_ID"]
+for loc in ("global", "us", "eu"):
+    host = "discoveryengine.googleapis.com" if loc == "global" else f"{loc}-discoveryengine.googleapis.com"
+    url = (f"https://{host}/v1/projects/{project}/locations/{loc}"
+           f"/collections/default_collection/engines")
+    req = urllib.request.Request(url, headers={
+        "Authorization": f"Bearer {token}", "X-Goog-User-Project": project,
+    })
+    print(f"=== Location: {loc} ===")
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            d = json.load(r)
+        print("\n".join(e.get("name", "") for e in d.get("engines", [])) or "(none)")
+    except urllib.error.HTTPError as e:
+        print(json.loads(e.read()).get("error", {}).get("message", f"HTTP {e.code}"))
+PY
 ```
 
 从返回的 `.../engines/<APP_ID>` 中提取 `<APP_ID>` 与对应的 `<LOC>`。若探测到多个引擎，向用户确认使用哪一个；若探测失败，请用户提供 GCP Project ID、Location 与 Engine App ID。

@@ -7,13 +7,20 @@
   1. 思考过程折叠   -> thought:true 分片映射为 delta.reasoning_content
   2. Agent 工具调用  -> 提示词双向桥接 [[TOOL_CALL]] <-> delta.tool_calls
   3. 多轮上下文     -> 最长消息前缀 Hash -> session 缓存池
-  4. 图片理解       -> Base64 图片先 addContextFile 再按 fileId 引用
-  5. 短句交互       -> assistSkippingMode=REQUEST_ASSIST 强制对话生成
+  4. 图片理解       -> Base64 图片经 sessions:addContextFile 挂到会话上下文
+  5. 通道熔断       -> 429 窗口计数冷却；TOS 措辞 403 冻结（语义对齐 POC 03）
 
 关键修正（相对原始方案）：
-  - 端点使用 v1alpha（assistSkippingMode 仅在 v1alpha 存在，v1 会报 Unknown name）
   - 修复 tool 角色消息的序列化 bug
   - 修正 ADC 无 quota_project 时需手动加 X-Goog-User-Project 头
+版本迁移（E5 实测 + v1/v1alpha discovery 文档核查，2026-12-21）：
+  - 默认走 GA 版 v1；仅带 tools 的请求走 v1alpha（保留 actionSpec.actionDisabled，
+    v1 无 actionSpec，该开关防止 GE 服务端内置动作抢答）
+  - 移除 assistSkippingMode：v1 报 Unknown name（E5 D 臂实测），v1alpha 不带该
+    字段也正常回复（E5 C 臂），「跳过」问题当日未复现
+  - 移除 fileIds 注入（缺陷 V7）：该字段在 v1/v1alpha schema 中均不存在，真实
+    上游必 400；图片改为仅 addContextFile 挂会话上下文，模型是否自动可见待真实
+    链路验证（历史上该路径从未通过真实上游，mock 断言只验了本端 payload 形状）
 安全加固（POC 01 实测缺陷修复，2026-12-21）：
   - V1: 无 Authorization 头的请求不再放行，一律 401
   - V2: 移除硬编码默认 API Key，PROXY_API_KEY 未配置时拒绝启动
@@ -72,7 +79,6 @@ PROJECT_ID = os.getenv("GCP_PROJECT_ID", "").strip()
 LOCATION = os.getenv("GE_LOCATION", "global").strip()  # "global" | "us" | "eu"
 APP_ID = os.getenv("GE_APP_ID", "").strip()
 PROXY_API_KEY = os.getenv("PROXY_API_KEY", "").strip()  # V2: 不再有默认值，未配置即拒绝启动
-API_VERSION = "v1alpha"  # assistSkippingMode / thought 等字段需 v1alpha
 HOST = os.getenv("GE_HOST", "127.0.0.1").strip()
 PORT = int(os.getenv("GE_PORT", "8000"))
 
@@ -135,6 +141,100 @@ TAIL_HOLD = 16
 def strip_trailing_separator(text: str) -> str:
     """剥离回答末尾的 "---"（及中文破折号）孤儿分隔符与其前后空白。"""
     return re.sub(r"\s*[-\u2014\u2015\u2500]{3,}\s*$", "", text).rstrip()
+
+
+class ChannelBreaker:
+    """通道级熔断器（本代理单坐席身份，实例即通道）。
+
+    语义对齐 POC 03 agy-shell 的 breaker.ts：
+      - 窗口内 429 达到阈值 -> 进入冷却期，冷却结束自动恢复
+      - 403 且响应体含 TOS 违规措辞 -> 通道冻结，须重启进程恢复
+      - 其余上游错误不改变熔断状态
+    """
+
+    TOS_MARKERS = (
+        "TOS_VIOLATION",
+        "TERMS_OF_SERVICE",
+        "terms of service",
+        "violation of the terms",
+        "prohibited",
+        "abuse",
+    )
+
+    def __init__(self, threshold: int, window_seconds: int, cooldown_seconds: int):
+        self.threshold = threshold
+        self.window_seconds = window_seconds
+        self.cooldown_seconds = cooldown_seconds
+        self._rate_limit_times: list[float] = []
+        self.frozen = False
+        self.frozen_reason = ""
+        self.cooldown_until = 0.0
+
+    def check(self) -> None:
+        """熔断生效（冻结或冷却中）时抛 503，否则放行。"""
+        if self.frozen:
+            raise HTTPException(
+                status_code=503,
+                detail=f"通道已冻结（上游 TOS 违规判定）：{self.frozen_reason}",
+            )
+        remaining = self.cooldown_until - time.time()
+        if remaining > 0:
+            raise HTTPException(
+                status_code=503,
+                detail=f"上游限速熔断冷却中，约 {int(remaining) + 1} 秒后恢复",
+            )
+
+    def record_rate_limit(self) -> bool:
+        """记录一次 429；窗口内达到阈值则开启冷却并清空计数，返回是否开启。"""
+        now = time.time()
+        self._rate_limit_times = [
+            t for t in self._rate_limit_times if now - t <= self.window_seconds
+        ]
+        self._rate_limit_times.append(now)
+        if len(self._rate_limit_times) >= self.threshold:
+            self.cooldown_until = now + self.cooldown_seconds
+            self._rate_limit_times.clear()
+            log.error(
+                "上游 429 达到阈值 %d 次，熔断冷却 %d 秒",
+                self.threshold,
+                self.cooldown_seconds,
+            )
+            return True
+        return False
+
+    def record_rejection(self, status_code: int, body_text: str) -> str:
+        """按上游错误状态与响应体分类处置，返回判定结果（供日志与响应映射）。"""
+        if status_code == 429:
+            opened = self.record_rate_limit()
+            return "rate_limit_cooldown_opened" if opened else "rate_limit_recorded"
+        if status_code == 403 and any(
+            marker.lower() in body_text.lower() for marker in self.TOS_MARKERS
+        ):
+            self.frozen = True
+            self.frozen_reason = body_text[:200]
+            log.critical(
+                "上游 403 含 TOS 违规措辞，通道冻结直至重启: %.200s", body_text
+            )
+            return "tos_violation_frozen"
+        return "passthrough"
+
+    def snapshot(self) -> dict[str, Any]:
+        remaining = self.cooldown_until - time.time()
+        return {
+            "frozen": self.frozen,
+            "frozen_reason": self.frozen_reason,
+            "cooldown_active": remaining > 0,
+            "cooldown_remaining_seconds": max(0, int(remaining)),
+            "window_rate_limit_count": len(self._rate_limit_times),
+            "threshold": self.threshold,
+        }
+
+
+BREAKER = ChannelBreaker(
+    threshold=int(os.getenv("GE_429_THRESHOLD", "2")),
+    window_seconds=int(os.getenv("GE_WINDOW_SECONDS", "600")),
+    cooldown_seconds=int(os.getenv("GE_COOLDOWN_SECONDS", "600")),
+)
 
 
 def get_bearer_token(auth_header: str | None) -> str:
@@ -332,14 +432,20 @@ async def upload_images_to_session(
     headers: dict[str, str],
     session_path: str,
     images: list[tuple[str, str]],
+    api_version: str,
 ) -> tuple[str, list[str]]:
-    """调用 sessions:addContextFile 上传 Base64 图片，返回绑定的 session 与 fileIds。"""
+    """调用 sessions:addContextFile 上传 Base64 图片，返回绑定的 session 与 fileId 列表。
+
+    缺陷 V7 修复后不再把 fileId 注入 assist payload（该字段在 v1/v1alpha
+    schema 中均不存在，真实上游会 400）；上传后图片作为会话上下文文件，
+    模型能否自动感知待真实链路验证。
+    """
     file_ids: list[str] = []
     current_session = session_path
 
     for idx, (mime_type, b64_data) in enumerate(images):
         ext = mime_type.split("/")[-1] or "png"
-        url = f"https://{API_HOST}/{API_VERSION}/{current_session}:addContextFile"
+        url = f"https://{API_HOST}/{api_version}/{current_session}:addContextFile"
         payload = {
             "fileName": f"workbuddy_img_{int(time.time())}_{idx}.{ext}",
             "mimeType": mime_type,
@@ -357,7 +463,13 @@ async def upload_images_to_session(
 
 @app.get("/health")
 async def health():
-    return {"status": "ok", "engine": APP_ID, "location": LOCATION}
+    return {
+        "status": "ok",
+        "engine": APP_ID,
+        "location": LOCATION,
+        "api_version_default": "v1",
+        "breaker": BREAKER.snapshot(),
+    }
 
 
 @app.get("/v1/models")
@@ -381,6 +493,7 @@ async def chat_completions(
     request: Request, authorization: str | None = Header(default=None)
 ):
     token = get_bearer_token(authorization)
+    BREAKER.check()
     body = await request.json()
 
     model_id: str = body.get("model", "ge-streamassist")
@@ -392,19 +505,23 @@ async def chat_completions(
 
     session_path, query_text, images = resolve_session_and_delta(messages, tools)
 
+    # 版本选择：默认 GA v1；带 tools 走 v1alpha 以保留 actionSpec.actionDisabled
+    # （v1 无 actionSpec，该开关防止 GE 服务端内置动作抢答，两条路径均有 E5 实测背书）
+    api_version = "v1alpha" if tools else "v1"
+
     log.info(
-        "请求进入 | 模型=%s | 流式=%s | 消息=%d条 | 工具=%d个 | 会话=%s | 问题=%d字",
+        "请求进入 | 模型=%s | 流式=%s | 消息=%d条 | 工具=%d个 | 会话=%s | 版本=%s | 问题=%d字",
         model_id,
         stream,
         len(messages),
         len(tools or []),
         "复用" if session_path else "新建",
+        api_version,
         len(query_text or ""),
     )
 
     assist_payload: dict[str, Any] = {
         "query": {"text": query_text},
-        "assistSkippingMode": "REQUEST_ASSIST",
     }
 
     # ge-agent-<AGENT_ID> 自动定向路由至对应 Gemini Enterprise 智能体
@@ -420,12 +537,13 @@ async def chat_completions(
     elif model_id.startswith("gemini-"):
         assist_payload["generationSpec"] = {"modelId": model_id}
 
-    # 携带本地动作清单时，关闭 GE 服务端内置动作，避免抢答
+    # 携带本地动作清单时，关闭 GE 服务端内置动作避免抢答（仅 v1alpha 有 actionSpec，
+    # 与上面的版本选择联动：tools 存在时必然走 v1alpha）
     if tools:
         assist_payload["actionSpec"] = {"actionDisabled": True}
 
     stream_url = (
-        f"https://{API_HOST}/{API_VERSION}/{BASE_ENGINE_PATH}"
+        f"https://{API_HOST}/{api_version}/{BASE_ENGINE_PATH}"
         f"/assistants/default_assistant:streamAssist?alt=sse"
     )
     chat_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
@@ -436,10 +554,9 @@ async def chat_completions(
     if not stream:
         async with httpx.AsyncClient(timeout=httpx.Timeout(240.0, connect=15.0)) as client:
             if images:
-                session_path, file_ids = await upload_images_to_session(
-                    client, headers, session_path, images
+                session_path, _file_ids = await upload_images_to_session(
+                    client, headers, session_path, images, api_version
                 )
-                assist_payload["fileIds"] = file_ids
             assist_payload["session"] = session_path
 
             full_answer: list[str] = []
@@ -450,7 +567,42 @@ async def chat_completions(
                 async with client.stream(
                     "POST", stream_url, headers=headers, json=assist_payload
                 ) as resp:
-                    resp.raise_for_status()
+                    if resp.status_code != 200:
+                        err_body = (await resp.aread()).decode("utf-8", "ignore")
+                        verdict = BREAKER.record_rejection(resp.status_code, err_body)
+                        log.error(
+                            "上游 streamAssist 返回非 2xx | 模型=%s | 状态=%s | 判定=%s | 耗时=%.1fs",
+                            model_id,
+                            resp.status_code,
+                            verdict,
+                            time.time() - started_at,
+                        )
+                        if verdict == "tos_violation_frozen":
+                            return JSONResponse(
+                                status_code=503,
+                                content={
+                                    "error": {
+                                        "message": "streamAssist 调用失败: 上游判定违规（TOS），通道已冻结，请联系管理员核查"
+                                    }
+                                },
+                            )
+                        if resp.status_code == 429:
+                            return JSONResponse(
+                                status_code=429,
+                                content={
+                                    "error": {
+                                        "message": "streamAssist 调用失败: 上游限速（429），已计入熔断窗口，请稍后重试"
+                                    }
+                                },
+                            )
+                        return JSONResponse(
+                            status_code=502,
+                            content={
+                                "error": {
+                                    "message": f"streamAssist 调用失败: HTTP {resp.status_code} {err_body[:200]}"
+                                }
+                            },
+                        )
                     async for line in resp.aiter_lines():
                         if not line.startswith("data:"):
                             continue
@@ -474,17 +626,6 @@ async def chat_completions(
                                 full_thought.append(txt)
                             else:
                                 full_answer.append(txt)
-            except httpx.HTTPStatusError as e:
-                log.error(
-                    "上游 streamAssist 返回非 2xx | 模型=%s | 状态=%s | 耗时=%.1fs",
-                    model_id,
-                    e.response.status_code,
-                    time.time() - started_at,
-                )
-                return JSONResponse(
-                    status_code=502,
-                    content={"error": {"message": f"streamAssist 调用失败: {e}"}},
-                )
             except httpx.HTTPError as e:
                 log.error(
                     "上游 streamAssist 非流式请求失败 | 模型=%s | 异常=%s: %s | 耗时=%.1fs",
@@ -570,10 +711,9 @@ async def chat_completions(
             cur_session = session_path
             if images:
                 try:
-                    cur_session, file_ids = await upload_images_to_session(
-                        client, headers, cur_session, images
+                    cur_session, _file_ids = await upload_images_to_session(
+                        client, headers, cur_session, images, api_version
                     )
-                    assist_payload["fileIds"] = file_ids
                 except Exception as e:  # noqa: BLE001
                     yield make_chunk({"content": f"\n[图片上传失败]: {e}"})
                     yield make_chunk({}, "stop")
@@ -593,11 +733,18 @@ async def chat_completions(
                 ) as resp:
                     if resp.status_code != 200:
                         err_body = await resp.aread()
+                        err_text = err_body.decode("utf-8", "ignore")
+                        verdict = BREAKER.record_rejection(resp.status_code, err_text)
+                        log.error(
+                            "上游 streamAssist 流式返回非 200 | 状态=%s | 判定=%s",
+                            resp.status_code,
+                            verdict,
+                        )
                         yield make_chunk(
                             {
                                 "content": (
                                     f"\n[StreamAssist 调用异常 HTTP {resp.status_code}]: "
-                                    f"{err_body.decode('utf-8', 'ignore')}"
+                                    f"{err_text}"
                                 )
                             }
                         )
