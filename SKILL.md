@@ -62,12 +62,13 @@ done
 bash scripts/install.sh \
   --project "<GCP_PROJECT_ID>" \
   --location "<GE_LOCATION>" \
-  --app-id "<GE_APP_ID>"
+  --app-id "<GE_APP_ID>" \
+  --api-key "<生成的密钥>"
 ```
 
 可选参数：
 - `--port <端口>`（默认 `8000`，端口冲突时更换）
-- `--api-key <自定义密钥>`（默认 `sk-workbuddy-local`）
+- `--api-key <密钥>`（**必填**，或导出环境变量 `PROXY_API_KEY`；生成：`openssl rand -hex 24`）
 - `--models "ge-streamassist,ge-neon,ge-carbon,ge-hydrogen"`（按引擎实际开放的模型调整）
 
 脚本会自动完成：
@@ -84,7 +85,7 @@ bash scripts/install.sh \
 ```bash
 curl -s http://127.0.0.1:8000/v1/chat/completions \
   -H "Content-Type: application/json" \
-  -H "Authorization: Bearer sk-workbuddy-local" \
+  -H "Authorization: Bearer <你的 PROXY_API_KEY>" \
   -d '{"model":"ge-streamassist","stream":false,"messages":[{"role":"user","content":"Reply OK only."}]}'
 ```
 

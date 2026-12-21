@@ -14,6 +14,12 @@
   - 端点使用 v1alpha（assistSkippingMode 仅在 v1alpha 存在，v1 会报 Unknown name）
   - 修复 tool 角色消息的序列化 bug
   - 修正 ADC 无 quota_project 时需手动加 X-Goog-User-Project 头
+安全加固（POC 01 实测缺陷修复，2026-12-21）：
+  - V1: 无 Authorization 头的请求不再放行，一律 401
+  - V2: 移除硬编码默认 API Key，PROXY_API_KEY 未配置时拒绝启动
+  - V5: 非流式路径对上游 SSE 中的非 JSON 行做容错跳过
+  - V6: 会话前缀哈希只取稳定字段（role/文本/工具名与参数），
+        不再受 reasoning_content、message.name、tool_call id 等易变字段影响
 """
 
 import hashlib
@@ -65,7 +71,7 @@ _load_dotenv()
 PROJECT_ID = os.getenv("GCP_PROJECT_ID", "").strip()
 LOCATION = os.getenv("GE_LOCATION", "global").strip()  # "global" | "us" | "eu"
 APP_ID = os.getenv("GE_APP_ID", "").strip()
-PROXY_API_KEY = os.getenv("PROXY_API_KEY", "sk-workbuddy-local").strip()
+PROXY_API_KEY = os.getenv("PROXY_API_KEY", "").strip()  # V2: 不再有默认值，未配置即拒绝启动
 API_VERSION = "v1alpha"  # assistSkippingMode / thought 等字段需 v1alpha
 HOST = os.getenv("GE_HOST", "127.0.0.1").strip()
 PORT = int(os.getenv("GE_PORT", "8000"))
@@ -74,6 +80,12 @@ if not PROJECT_ID or not APP_ID:
     raise SystemExit(
         "[ERROR] 缺少必填环境变量 GCP_PROJECT_ID 或 GE_APP_ID。"
         "请在同目录 .env 或环境变量中配置后重启。"
+    )
+if not PROXY_API_KEY:
+    raise SystemExit(
+        "[ERROR] 缺少必填环境变量 PROXY_API_KEY（本地网关鉴权 Key）。\n"
+        "生成一个：openssl rand -hex 24\n"
+        "写入同目录 .env（PROXY_API_KEY=...）或环境变量后重启。"
     )
 
 # 模型名 -> 引擎底层生成模型（generationSpec.modelId）
@@ -126,13 +138,22 @@ def strip_trailing_separator(text: str) -> str:
 
 
 def get_bearer_token(auth_header: str | None) -> str:
-    """优先透传客户端传入的 Google OAuth 令牌 (ya29.*)，否则用本地 ADC 凭据。"""
-    if auth_header and auth_header.startswith("Bearer "):
-        client_key = auth_header.removeprefix("Bearer ").strip()
-        if client_key.startswith("ya29."):
-            return client_key
-        if PROXY_API_KEY and client_key != PROXY_API_KEY:
-            raise HTTPException(status_code=401, detail="Invalid API Key")
+    """校验客户端凭据，返回用于上游调用的 Google 访问令牌。
+
+    两条合法路径：
+      - Bearer ya29.*：客户端直传自己的 Google OAuth 短期令牌（多身份归因预留）。
+      - Bearer $PROXY_API_KEY：共享网关 Key，通过后换用本机 ADC 凭据。
+    其余一律 401。无头请求不再放行（POC 01 缺陷 V1 修复）。
+    """
+    if not auth_header or not auth_header.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="缺少 Authorization: Bearer 头")
+    client_key = auth_header.removeprefix("Bearer ").strip()
+    if not client_key:
+        raise HTTPException(status_code=401, detail="Bearer 令牌为空")
+    if client_key.startswith("ya29."):
+        return client_key
+    if client_key != PROXY_API_KEY:
+        raise HTTPException(status_code=401, detail="Invalid API Key")
     if not _adc_creds.valid:
         try:
             _adc_creds.refresh(google.auth.transport.requests.Request())
@@ -153,8 +174,35 @@ def build_headers(token: str) -> dict[str, str]:
     }
 
 
+def _canonical_message(msg: dict[str, Any]) -> str:
+    """抽取会话前缀判定的稳定字段：role + 文本内容 + 工具名与参数。
+
+    刻意排除 reasoning_content、message.name、tool_call id 等易变字段：
+    客户端回传历史时这些字段可能被增删改写，若参与哈希会让已缓存的
+    Session 永远无法复用（POC 01 缺陷 V6 的根因）。
+    """
+    role = msg.get("role", "")
+    content = msg.get("content")
+    if isinstance(content, str):
+        parts: list[str] = [content]
+    elif isinstance(content, list):
+        parts = [
+            p.get("text", "")
+            for p in content
+            if isinstance(p, dict) and p.get("type") == "text"
+        ]
+    else:
+        parts = []
+    fields = [role, *parts]
+    if role == "assistant" and msg.get("tool_calls"):
+        for tc in msg["tool_calls"]:
+            fn = tc.get("function", {}) if isinstance(tc, dict) else {}
+            fields.append(f"{fn.get('name', '')}:{fn.get('arguments', '')}")
+    return "\x1f".join(fields)
+
+
 def hash_messages(messages: list[dict[str, Any]]) -> str:
-    canonical = json.dumps(messages, ensure_ascii=False, sort_keys=True)
+    canonical = "\n".join(_canonical_message(m) for m in messages)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
@@ -406,7 +454,15 @@ async def chat_completions(
                     async for line in resp.aiter_lines():
                         if not line.startswith("data:"):
                             continue
-                        chunk = json.loads(line[5:].strip())
+                        raw_json = line[5:].strip()
+                        if not raw_json:
+                            continue
+                        try:
+                            chunk = json.loads(raw_json)
+                        except json.JSONDecodeError:
+                            # V5: 非流式路径与流式路径同样容错，跳过无法解析的行
+                            log.warning("非流式响应存在非 JSON 行，已跳过: %.120s", raw_json)
+                            continue
                         if chunk.get("sessionInfo", {}).get("session"):
                             resolved_session = chunk["sessionInfo"]["session"]
                         for reply in chunk.get("answer", {}).get("replies", []):

@@ -10,7 +10,7 @@ INSTALL_DIR="${GE_INSTALL_DIR:-$HOME/.local/share/ge-streamassist}"
 GCP_PROJECT_ID="${GCP_PROJECT_ID:-}"
 GE_LOCATION="${GE_LOCATION:-global}"
 GE_APP_ID="${GE_APP_ID:-}"
-PROXY_API_KEY="${PROXY_API_KEY:-sk-workbuddy-local}"
+PROXY_API_KEY="${PROXY_API_KEY:-}"
 GE_HOST="${GE_HOST:-127.0.0.1}"
 GE_PORT="${GE_PORT:-8000}"
 GE_MODELS="${GE_MODELS:-ge-streamassist,ge-neon,ge-carbon,ge-hydrogen}"
@@ -28,7 +28,7 @@ usage() {
 可选参数:
   --location <loc>   引擎区域: global | us | eu（默认: global）
   --port <port>      本地监听端口（默认: 8000）
-  --api-key <key>    本地网关鉴权 Key（默认: sk-workbuddy-local）
+  --api-key <key>    本地网关鉴权 Key（必填，或导出环境变量 PROXY_API_KEY；生成：openssl rand -hex 24）
   --models <list>    写入 WorkBuddy 的模型 ID，逗号分隔（默认: ge-streamassist,ge-neon,ge-carbon,ge-hydrogen）
   --no-autostart     不注册开机自启，仅前台/手动启动
 EOF
@@ -50,6 +50,12 @@ done
 
 if [[ -z "$GCP_PROJECT_ID" || -z "$GE_APP_ID" ]]; then
   echo "[ERROR] 必须提供 --project 和 --app-id" >&2
+  usage
+  exit 1
+fi
+
+if [[ -z "$PROXY_API_KEY" ]]; then
+  echo "[ERROR] 必须提供 --api-key 或环境变量 PROXY_API_KEY（生成：openssl rand -hex 24）" >&2
   usage
   exit 1
 fi

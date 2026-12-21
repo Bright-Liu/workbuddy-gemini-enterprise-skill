@@ -23,13 +23,20 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Configure WorkBuddy models.json for Gemini Enterprise")
     parser.add_argument("--models-file", default=os.path.expanduser("~/.workbuddy/models.json"))
     parser.add_argument("--url", default="http://127.0.0.1:8000/v1")
-    parser.add_argument("--api-key", default="sk-workbuddy-local")
+    parser.add_argument(
+        "--api-key",
+        default=os.getenv("PROXY_API_KEY", ""),
+        help="本地网关鉴权 Key（必填，可用环境变量 PROXY_API_KEY）",
+    )
     parser.add_argument(
         "--models",
         default="ge-streamassist,ge-neon,ge-carbon,ge-hydrogen",
         help="逗号分隔的模型 ID 列表",
     )
     args = parser.parse_args()
+
+    if not args.api_key:
+        parser.error("--api-key 或环境变量 PROXY_API_KEY 必填（生成：openssl rand -hex 24）")
 
     models_path = Path(args.models_file)
     models_path.parent.mkdir(parents=True, exist_ok=True)
